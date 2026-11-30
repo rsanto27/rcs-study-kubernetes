@@ -42,7 +42,7 @@ kind runs Kubernetes clusters where each "node" is a Docker container. It is use
 | `kind get nodes --name study` | List the node containers of a cluster |
 | `kind get kubeconfig --name study` | Print the cluster's kubeconfig to stdout |
 | `kind export kubeconfig --name study` | Merge the cluster's kubeconfig into `~/.kube/config` |
-| `kind load docker-image my-app:1.0 --name study` | Copy a local Docker image into the cluster nodes |
+| `kind load docker-image nginx-study-app:v2 --name study` | Copy a local Docker image into the cluster nodes (needed because kind nodes can't see your local Docker images) |
 | `kind export logs ./logs --name study` | Save cluster logs for troubleshooting |
 | `kind delete cluster --name study` | Delete a cluster and its containers |
 
@@ -69,6 +69,11 @@ kubectl is the command-line client for the Kubernetes API. Every action in this 
 | `kubectl port-forward deployment/nginx-deployment 8080:80` | Forward local port 8080 to a Deployment's Pod |
 | `kubectl create deployment nginx --image=nginx` | Create a Deployment imperatively |
 | `kubectl scale deployment nginx --replicas=4` | Change the replica count |
+| `kubectl rollout status deployment/<name>` | Wait until a Deployment's rollout finishes and report its progress |
+| `kubectl rollout history deployment/<name>` | List the saved revisions of a Deployment |
+| `kubectl rollout history deployment/<name> --revision=2` | Show the Pod template stored in one revision |
+| `kubectl rollout undo deployment/<name>` | Roll back to the previous revision |
+| `kubectl rollout restart deployment/<name>` | Recreate the Pods of a Deployment without changing its spec |
 | `kubectl apply -f k8s/deployment.yaml` | Create or update objects from a file (declarative) |
 | `kubectl delete pod <name>` | Delete one Pod (its Deployment creates a replacement) |
 | `kubectl delete -f k8s/deployment.yaml` | Delete the objects defined in a file |
@@ -222,3 +227,130 @@ Expected: `service "nginx-service" deleted`. The Deployment keeps running; delet
 - The Service selects by label, not by name. Any Pod with `app: nginx` gets traffic, including Pods from the imperative `nginx` Deployment in Step 2.
 - `port-forward` connects to one Pod behind the Service, so it is for testing, not for load balancing.
 - A Service with no matching Pods has no endpoints, and requests to it fail. Check `kubectl describe service nginx-service` if `curl` fails.
+
+### Step 5: build and test nginx app
+
+`nginx-app/` holds a custom image based on `nginx:latest`. `nginx-app/default.conf` replaces the default site with hardcoded endpoints: `/`, `/health`, `/healthz`, `/readyz`, and `/api/info`. `/healthz` and `/readyz` follow the Kubernetes naming convention for liveness and readiness checks. `nginx-app/Dockerfile` copies that config into the image. Build and test the image locally with Docker before putting it into the cluster.
+
+Build the image for amd64, the architecture of this machine:
+
+```bash
+docker build --platform linux/amd64 -t nginx-study-app:v1 nginx-app/
+```
+
+Expected: `Successfully tagged nginx-study-app:v1`.
+
+Run the container. The command stays in the foreground, so use a second terminal for the tests:
+
+```bash
+docker run --rm -p 8080:80 nginx-study-app:v1
+```
+
+Expected: nginx starts with `Configuration complete; ready for start up`.
+
+In the second terminal, test each endpoint:
+
+```bash
+curl -i http://localhost:8080/
+curl -i http://localhost:8080/health
+curl -i http://localhost:8080/healthz
+curl -i http://localhost:8080/readyz
+curl -i http://localhost:8080/api/info
+```
+
+Expected:
+- `/` returns `200 OK` with the body `Hello from the nginx study app`.
+- `/health` returns `200 OK` with the body `ok`.
+- `/healthz` returns `200 OK` with the body `ok`.
+- `/readyz` returns `200 OK` with the body `ready`.
+- `/api/info` returns `200 OK` with `{"app":"nginx-study-app","version":"1.0.0","status":"running"}`.
+
+Stop the container with Ctrl+C in the first terminal. Because of `--rm`, it is removed automatically.
+
+### Cleanup
+
+```bash
+docker image rm nginx-study-app:v1   # optional: removes the local image
+```
+
+### Pitfalls
+
+- Port `8080` is also used by `kubectl port-forward` in Step 4. Stop that command before running the container, or use another port such as `-p 8081:80`.
+- The image only exists in your local Docker. Before the cluster can use it, load it into the kind nodes: `kind load docker-image nginx-study-app:v2 --name study`. Otherwise the Pods fail with `ErrImagePull`, because Kubernetes tries to pull it from Docker Hub.
+
+### Step 6: deploy the nginx app with its own service
+
+Step 5 built the image. Step 6 runs it in the cluster with its own Deployment and Service, separate from the `nginx` objects of Steps 3 and 4. The labels are different (`app: app-test`), so the two sets of objects don't select each other's Pods.
+
+- `k8s/deployment-app-test.yaml` runs 3 replicas of `nginx-study-app:v2` on container port `80`.
+- `k8s/service-app-test.yaml` is a ClusterIP Service named `app-test-service`. It listens on port `3001` and forwards to port `80` of the Pods.
+
+Load the image into the kind nodes first (see the pitfall in Step 5):
+
+```bash
+kind load docker-image nginx-study-app:v2 --name study
+```
+
+Apply both files:
+
+```bash
+kubectl apply -f k8s/deployment-app-test.yaml
+kubectl apply -f k8s/service-app-test.yaml
+```
+
+Expected: `deployment.apps/deployment-app-test created` and `service/app-test-service created`. On later runs, `unchanged` or `configured` is printed instead.
+
+Wait for the rollout to finish:
+
+```bash
+kubectl rollout status deployment/deployment-app-test
+```
+
+Expected: `deployment "deployment-app-test" successfully rolled out`.
+
+Check the Pods and the Service:
+
+```bash
+kubectl get pods -l app=app-test
+kubectl get service app-test-service
+```
+
+Expected: three Pods with `READY` `1/1` and `STATUS` `Running`. The Service shows `PORT(S)` `3001/TCP`.
+
+To test from your machine, forward a local port to the Service. This command keeps running until you stop it with Ctrl+C:
+
+```bash
+kubectl port-forward service/app-test-service 8081:3001
+```
+
+In a second terminal, test each endpoint:
+
+```bash
+curl -i http://localhost:8081/
+curl -i http://localhost:8081/health
+curl -i http://localhost:8081/healthz
+curl -i http://localhost:8081/readyz
+curl -i http://localhost:8081/api/info
+```
+
+Expected: the same responses as Step 5 (`200 OK` for every endpoint, with the bodies `Hello from the nginx study app`, `ok`, `ok`, `ready`, and the JSON from `/api/info`).
+
+To see the logs from all three Pods, with the Pod name at the start of each line:
+
+```bash
+kubectl logs -l app=app-test --prefix --max-log-requests=10
+```
+
+### Cleanup
+
+```bash
+kubectl delete -f k8s/service-app-test.yaml
+kubectl delete -f k8s/deployment-app-test.yaml
+kubectl get pods -l app=app-test   # should report "No resources found"
+```
+
+### Pitfalls
+
+- If `port-forward` prints `address already in use`, another process is using that local port. Pick a different one, such as `8082:3001`, or stop the other process.
+- `ErrImagePull` on the Pods means the image was not loaded into the kind nodes. Run the `kind load` command above, then `kubectl rollout restart deployment/deployment-app-test` so the Pods are recreated.
+- The Service port (`3001`) and the container port (`80`) are different on purpose. The Service listens on `3001`, so clients use that port, not `80`.
