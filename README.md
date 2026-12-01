@@ -61,6 +61,7 @@ kubectl is the command-line client for the Kubernetes API. Every action in this 
 | `kubectl config use-context kind-study` | Switch to another cluster |
 | `kubectl get nodes` | List the cluster nodes |
 | `kubectl get pods -A` | List Pods in all namespaces |
+| `kubectl get pods -n kube-system` | List Pods in the `kube-system` namespace, where the cluster's own components run (for example `kube-apiserver`, `etcd`, `coredns`, `kube-proxy`) |
 | `kubectl get deployments` | List Deployments in the current namespace |
 | `kubectl describe pod <name>` | Show details and recent events of one object |
 | `kubectl logs <pod>` | Print a Pod's container logs |
@@ -354,3 +355,193 @@ kubectl get pods -l app=app-test   # should report "No resources found"
 - If `port-forward` prints `address already in use`, another process is using that local port. Pick a different one, such as `8082:3001`, or stop the other process.
 - `ErrImagePull` on the Pods means the image was not loaded into the kind nodes. Run the `kind load` command above, then `kubectl rollout restart deployment/deployment-app-test` so the Pods are recreated.
 - The Service port (`3001`) and the container port (`80`) are different on purpose. The Service listens on `3001`, so clients use that port, not `80`.
+
+### Step 7: add probes to the app Deployment
+
+Kubernetes doesn't know whether a container is healthy just because it is running. A **probe** is a check the kubelet runs on each container. `k8s/deployment-app-test.yaml` defines three probes, each an HTTP `GET` to an endpoint from Step 5:
+
+| Probe | Path | What a failure means |
+|-------|------|----------------------|
+| `startupProbe` | `/health` | The app hasn't started yet. Liveness and readiness checks wait until it passes. After `failureThreshold` failures, the container is restarted. |
+| `livenessProbe` | `/healthz` | The app is stuck. The kubelet restarts the container. |
+| `readinessProbe` | `/readyz` | The app can't take traffic right now. The Pod shows `READY 0/1` and is removed from the Service's endpoints, but it is not restarted. |
+
+Apply the updated Deployment. Because the Pod template changed, Kubernetes replaces the Pods with a rolling update:
+
+```bash
+kubectl apply -f k8s/deployment-app-test.yaml
+```
+
+Expected: `deployment.apps/deployment-app-test configured`.
+
+Wait for the rollout. `rollout status` only finishes once the new Pods pass their readiness probe:
+
+```bash
+kubectl rollout status deployment/deployment-app-test
+```
+
+Expected: `deployment "deployment-app-test" successfully rolled out`.
+
+Check that the probes are registered and passing:
+
+```bash
+kubectl get pods -l app=app-test
+kubectl describe pod -l app=app-test | grep -E "Startup|Liveness|Readiness"
+```
+
+Expected: three Pods with `READY` `1/1` and `RESTARTS` `0`. The `describe` output shows each probe with its path and timing, similar to:
+
+```
+Startup:     http-get http://:80/health delay=0s timeout=1s period=10s #success=1 #failure=3
+Liveness:    http-get http://:80/healthz delay=5s timeout=1s period=5s #success=1 #failure=3
+Readiness:   http-get http://:80/readyz delay=5s timeout=1s period=5s #success=1 #failure=3
+```
+
+Probe failures are recorded as events. To see them, run:
+
+```bash
+kubectl get events --field-selector involvedObject.kind=Pod --sort-by=.lastTimestamp
+```
+
+### Cleanup
+
+```bash
+kubectl delete -f k8s/service-app-test.yaml
+kubectl delete -f k8s/deployment-app-test.yaml
+kubectl get pods -l app=app-test   # should report "No resources found"
+```
+
+### Pitfalls
+
+- A probe with a misspelled field name is rejected at apply time. Kubernetes reports `strict decoding error: unknown field ...`, and nothing in the file is applied. Check the spelling of `startupProbe`, `livenessProbe`, and `readinessProbe`.
+- The startup probe holds off the liveness and readiness probes until it passes. Because of that, `initialDelaySeconds` on the other two probes adds little. It does no harm.
+- A liveness probe that fails too often causes restart loops. The `RESTARTS` count in `kubectl get pods` goes up. Use `kubectl describe pod <name>` to see the reason in the Events section.
+- Probes only check the port inside the Pod. A Pod can pass its probes and still return errors on other paths.
+
+### Step 8: rolling updates with zero unavailable Pods
+
+When the Pod template changes, a Deployment replaces its Pods gradually. The `strategy` block in `k8s/deployment-app-test.yaml` controls how fast:
+
+- `maxUnavailable: 0` means the number of ready Pods never drops below `replicas` (3) during an update.
+- `maxSurge: 2` means up to 2 extra Pods (5 total) can run while the update is in progress.
+
+Together with the readiness probe from Step 7, this gives a rollout where old Pods are removed only after their replacements report `READY 1/1`. The Service only sends traffic to ready Pods, so clients keep getting responses.
+
+Apply the file, so the `strategy` block is stored in the cluster:
+
+```bash
+kubectl apply -f k8s/deployment-app-test.yaml
+```
+
+Expected: `deployment.apps/deployment-app-test unchanged` if Step 7 was already applied, or `configured` otherwise.
+
+Trigger a rolling update without changing the image. `rollout restart` replaces the Pods one by one with the same spec:
+
+```bash
+kubectl rollout restart deployment/deployment-app-test
+kubectl get pods -l app=app-test -w
+```
+
+Expected: `deployment.apps/deployment-app-test restarted`. In the watch output, new Pods appear and reach `1/1 Running` before the old ones move to `Terminating`. Press Ctrl+C to stop watching.
+
+Wait for the rollout to finish, then check the ReplicaSets. Each update creates a new ReplicaSet, and the old one is kept (scaled to 0) so you can roll back:
+
+```bash
+kubectl rollout status deployment/deployment-app-test
+kubectl get replicasets -l app=app-test
+```
+
+Expected: `deployment "deployment-app-test" successfully rolled out`. Two ReplicaSets are listed with names that start with `deployment-app-test-`. The current one shows `3` in `DESIRED`, `CURRENT`, and `READY`. The old one shows `0`.
+
+Check the revision history, then roll back to the previous revision:
+
+```bash
+kubectl rollout history deployment/deployment-app-test
+kubectl rollout undo deployment/deployment-app-test
+kubectl rollout status deployment/deployment-app-test
+```
+
+Expected: `rollout history` lists at least two revisions. `rollout undo` prints `deployment.apps/deployment-app-test rolled back`, and the rollout finishes with the same message as before.
+
+### Cleanup
+
+```bash
+kubectl delete -f k8s/service-app-test.yaml
+kubectl delete -f k8s/deployment-app-test.yaml
+kubectl get replicasets -l app=app-test   # should report "No resources found"
+```
+
+### Pitfalls
+
+- `maxSurge: 2` needs room for 2 extra Pods, each limited to `128Mi` memory and `500m` CPU. On a small kind cluster, Pods can stay `Pending` if the nodes run out of resources. Check with `kubectl describe pod <name>`.
+- A new image that fails its readiness probe stalls the rollout. Because `maxUnavailable` is 0, the old Pods keep serving traffic. `kubectl rollout status` doesn't finish, so it's the signal to run `kubectl rollout undo`.
+- `rollout restart` changes an annotation on the Pod template, so it creates a new revision in `rollout history`, even though the image is the same.
+- `port-forward` connects to one Pod and drops when that Pod is replaced. Use `kubectl get pods -w` to watch the rollout, not a `port-forward` session.
+
+### Step 9: measure resource usage with metrics-server
+
+`kubectl top` shows the CPU and memory used by nodes and Pods. It reads from **metrics-server**, an add-on that isn't installed in a new kind cluster. It collects usage from each node's kubelet and serves it through the Kubernetes API.
+
+Confirm you're pointing at the study cluster before installing anything:
+
+```bash
+kubectl config current-context
+```
+
+Expected: `kind-study`.
+
+Install metrics-server, pinned to version `v0.9.1`:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+```
+
+Expected: a list of `created` lines for the ServiceAccount, RBAC objects, Service, Deployment, and APIService, ending with `deployment.apps/metrics-server created`.
+
+On kind, the kubelets use self-signed certificates, so metrics-server can't verify them and its Pod stays `0/1 Ready`. Tell it to skip verification by adding the `--kubelet-insecure-tls` argument. This is for local study clusters only:
+
+```bash
+kubectl edit deployment metrics-server -n kube-system
+```
+
+In the editor, find `spec.template.spec.containers[0].args` and add this line to the list, with the same indentation as the other `- --...` entries:
+
+```yaml
+        - --kubelet-insecure-tls
+```
+
+Save and close the editor. Kubernetes starts a new metrics-server Pod. Check that it becomes ready:
+
+```bash
+kubectl get pods -n kube-system -l k8s-app=metrics-server
+```
+
+Expected: one Pod with `READY` `1/1` and `STATUS` `Running`. This can take up to a minute.
+
+Once the Pod is ready, read the usage:
+
+```bash
+kubectl top nodes
+kubectl top pods
+kubectl top pods -A
+```
+
+Expected: `kubectl top nodes` lists the three kind nodes with `CPU(cores)`, `CPU%`, `MEMORY(bytes)`, and `MEMORY%`. `kubectl top pods` lists the Pods in the `default` namespace, and `-A` lists all namespaces, including `kube-system`. Each Pod shows its current CPU and memory usage.
+
+If `kubectl top` prints `error: Metrics API not available`, the metrics-server Pod isn't ready yet. Wait a minute and try again.
+
+### Cleanup
+
+```bash
+kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+kubectl top nodes   # should fail with "Metrics API not available"
+```
+
+Expected: the metrics-server objects are deleted, and `kubectl top` can no longer read metrics.
+
+### Pitfalls
+
+- `kubectl edit` opens your editor. If the editor doesn't save, or the YAML is invalid, the change is not applied. Run `kubectl get deployment metrics-server -n kube-system -o yaml` to check the saved args.
+- The `--kubelet-insecure-tls` flag turns off certificate checking for the kubelets. Don't use it outside a local study cluster.
+- `kubectl top` shows current usage, not history. For trends, you need a monitoring tool such as Prometheus.
+- The values are averages over a short window, so a Pod that just started can show near-zero usage.
