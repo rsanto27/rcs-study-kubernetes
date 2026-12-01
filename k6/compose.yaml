@@ -1,0 +1,12 @@
+services:
+  k6:
+    image: grafana/k6:latest
+    # Share the host network so k6 can reach the port-forward on localhost:8081.
+    # This works on Linux, which is the machine used for this repo.
+    network_mode: host
+    environment:
+      TARGET_URL: http://localhost:8081
+    volumes:
+      - ./:/scripts:ro
+    # The grafana/k6 image starts the k6 binary, so the command begins with "run".
+    command: run /scripts/api-info-stress.js

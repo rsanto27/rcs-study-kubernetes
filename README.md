@@ -545,3 +545,128 @@ Expected: the metrics-server objects are deleted, and `kubectl top` can no longe
 - The `--kubelet-insecure-tls` flag turns off certificate checking for the kubelets. Don't use it outside a local study cluster.
 - `kubectl top` shows current usage, not history. For trends, you need a monitoring tool such as Prometheus.
 - The values are averages over a short window, so a Pod that just started can show near-zero usage.
+
+### Step 10: scale the app automatically with a HorizontalPodAutoscaler
+
+Step 9 showed how much CPU and memory the Pods use. A **HorizontalPodAutoscaler** (HPA) uses those numbers to change the replica count. `k8s/hpa-app-test.yaml` targets `deployment-app-test` and keeps the average CPU use near 50% of each Pod's request, and memory near 80%. It never goes below 3 or above 10 Pods.
+
+Because the HPA reads metrics from metrics-server, Step 9 must be working first:
+
+```bash
+kubectl top pods -l app=app-test
+```
+
+Expected: three Pods with CPU and memory values. If it prints `Metrics API not available`, finish Step 9 first.
+
+Apply the HPA:
+
+```bash
+kubectl apply -f k8s/hpa-app-test.yaml
+```
+
+Expected: `horizontalpodautoscaler.autoscaling/hpa-app-test created`.
+
+Check the HPA. The `TARGETS` column shows current use against the target:
+
+```bash
+kubectl get hpa hpa-app-test
+kubectl describe hpa hpa-app-test
+```
+
+Expected: `REFERENCE` is `Deployment/deployment-app-test`, `MINPODS` is `3`, and `MAXPODS` is `10`. Right after creation, `TARGETS` can show `<unknown>/50%` until metrics-server has data for a minute or two.
+
+To make the HPA scale up, send requests to the Service from inside the cluster. This Pod loops forever, sending requests to `app-test-service`:
+
+```bash
+kubectl run load-generator --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O /dev/null http://app-test-service:3001/; done"
+```
+
+Expected: `pod/load-generator created`. Watch the HPA and the Pods in a second terminal:
+
+```bash
+kubectl get hpa hpa-app-test -w
+kubectl get pods -l app=app-test -w
+```
+
+Expected: `TARGETS` rises above `50%`, and `REPLICAS` increases beyond 3, up to 10. New Pods appear as `0/1` and then `1/1 Running`. Press Ctrl+C to stop watching.
+
+Stop the load and watch the HPA scale back down:
+
+```bash
+kubectl delete pod load-generator
+kubectl get hpa hpa-app-test -w
+```
+
+Expected: `pod "load-generator" deleted`. Scaling down is slow on purpose. The HPA waits about 5 minutes before it removes Pods, so `REPLICAS` drops back to 3 after that delay.
+
+### Cleanup
+
+```bash
+kubectl delete pod load-generator --ignore-not-found
+kubectl delete -f k8s/hpa-app-test.yaml
+kubectl delete -f k8s/service-app-test.yaml
+kubectl delete -f k8s/deployment-app-test.yaml
+kubectl get hpa,deployments,services -l app=app-test   # should report "No resources found" for the HPA and deployment
+```
+
+### Pitfalls
+
+- An HPA needs CPU **requests** to calculate a percentage. `deployment-app-test` doesn't set requests, so Kubernetes uses the limits as requests. The limit is `50m`, so `50%` means about `25m` of CPU per Pod. Use `kubectl describe pod` to check the requests.
+- The Deployment still sets `replicas: 3`. Running `kubectl apply -f k8s/deployment-app-test.yaml` sets the replica count back to 3, which fights the HPA. The usual fix is to remove the `replicas` field from the Deployment once the HPA is in use.
+- `TARGETS` shows `<unknown>` if metrics-server has no data, or if the Pods have no requests. `kubectl describe hpa hpa-app-test` shows the reason under `Conditions`.
+- `port-forward` to a Service sends traffic to one Pod. The load generator runs inside the cluster, so it reaches the Service through its DNS name, `app-test-service`.
+
+### Step 11: stress test the API with k6 in Docker Compose
+
+[k6](https://grafana.com/docs/k6/latest/) is a load-testing tool. Its test is a JavaScript file, and it runs in a container, so there is nothing extra to install. `k6/api-info-stress.js` ramps up to 100 virtual users, calling `GET /api/info` in a loop. The test fails if more than 1% of requests fail or if the 95th percentile is slower than 500 ms.
+
+The compose file runs k6 with `network_mode: host`, so it can reach `localhost:8081`. This works on Linux. Start a port-forward to the Service in one terminal. It keeps running until you press Ctrl+C:
+
+```bash
+kubectl port-forward service/app-test-service 8081:3001
+```
+
+In a second terminal, check that the endpoint answers before starting the test:
+
+```bash
+curl -i http://localhost:8081/api/info
+```
+
+Expected: `HTTP/1.1 200 OK` with the body `{"app":"nginx-study-app","version":"1.0.0","status":"running"}`.
+
+Optionally, in a third terminal, watch the HPA from Step 10 react to the load:
+
+```bash
+kubectl get hpa hpa-app-test -w
+```
+
+Run the test from the repository root:
+
+```bash
+docker compose -f k6/compose.yaml up --abort-on-container-exit
+```
+
+Expected: k6 prints a progress bar and then a summary. The `checks` line shows `100.00%` passing, and `http_req_failed` is `0.00%`. Both thresholds show `✓`. The command exits when the 90-second test ends, and the container exits with code `0`. If a threshold fails, k6 reports `✗` on that line and exits with code `99`.
+
+Check the exit code:
+
+```bash
+echo $?
+```
+
+Expected: `0` if all thresholds passed, `99` if one failed. This is the value from the `docker compose` command above, so run it right after the test.
+
+### Cleanup
+
+```bash
+docker compose -f k6/compose.yaml down
+```
+
+Expected: `Container k6-k6-1 Removed` and the network is removed. Then press Ctrl+C in the port-forward terminal.
+
+### Pitfalls
+
+- `network_mode: host` works on Linux only. On Docker Desktop for macOS or Windows, use `host.docker.internal` as the target and bind the port-forward to all addresses with `--address 0.0.0.0`.
+- The port-forward sends all requests to one Pod. For a test that spreads load across the Deployment, run k6 inside the cluster, for example as a Pod that calls `http://app-test-service:3001/api/info`.
+- `port-forward` can drop under heavy load. If k6 reports many failed requests, check the port-forward terminal for errors.
+- `grafana/k6:latest` can change over time. Pin a version tag in `compose.yaml` if you need repeatable results.
